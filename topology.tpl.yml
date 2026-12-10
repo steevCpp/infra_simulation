@@ -1,0 +1,119 @@
+# Lab Zabbix multi-segments : 1 routeur FRR, 4 segments, 1 proxy actif par segment
+# GABARIT : setup.sh génère topology.clab.yml en remplaçant @ZBX_TAG@ par le tag correspondant
+# à la version de ton zabbix_server (ex. alpine-7.0-latest). Ne pas déployer ce fichier directement.
+name: zbx
+
+mgmt:
+  network: clab-zbx-mgmt          # réseau Docker hors-bande (eth0) : DNS, accès internet (apk), accès web
+  ipv4-subnet: 10.99.99.0/24     # hors des pools Docker par défaut (172.17-31/16, 192.168/20)
+
+topology:
+  defaults:
+    kind: linux
+
+  nodes:
+    # ---------- Bridges Linux de l'hôte (créés par setup.sh) ----------
+    br-mgmt: { kind: bridge }     # 10.10.0.0/24  supervision (bridge géré par Docker, cf. setup.sh)
+    br-srv:  { kind: bridge }     # 10.10.10.0/24 serveurs Linux
+    br-net:  { kind: bridge }     # 10.10.20.0/24 équipements réseau / imprimantes (SNMP)
+    br-dmz:  { kind: bridge }     # 10.10.30.0/24 DMZ
+
+    # ---------- Cœur : routeur inter-segments + pare-feu (iptables posé par addressing.sh) ----------
+    r1:
+      image: quay.io/frrouting/frr:9.1.0
+      binds:
+        - r1/daemons:/etc/frr/daemons
+        - r1/frr.conf:/etc/frr/frr.conf
+
+    # ---------- Plan de supervision ----------
+    # Pas de server/DB/frontend ici : TON conteneur Zabbix existant est branché sur br-mgmt
+    # (réseau Docker "zbx-lab-mgmt", IP 10.10.0.10) par setup.sh.
+
+    # ---------- Segment SRV 10.10.10.0/24 ----------
+    proxy-srv:                             # eth1 = 10.10.10.2
+      image: zabbix/zabbix-proxy-sqlite3:@ZBX_TAG@
+      env: &proxyenv
+        ZBX_HOSTNAME: proxy-srv            # doit correspondre au nom du proxy dans le frontend
+        ZBX_SERVER_HOST: 10.10.0.10        # joint via r1 (seul flux autorisé : proxy -> server tcp/10051)
+        ZBX_PROXYMODE: "0"                 # proxy actif
+        ZBX_ENABLEREMOTECOMMANDS: "1"      # install d'agent par SSH depuis une action de discovery
+        ZBX_STARTDISCOVERERS: "2"
+        ZBX_TIMEOUT: "30"
+
+    web01:                                 # 10.10.10.11, agent présent -> autoregistration
+      image: zabbix/zabbix-agent2:@ZBX_TAG@
+      env:
+        ZBX_HOSTNAME: web01
+        ZBX_SERVER_HOST: 10.10.10.2        # Server + ServerActive = proxy local
+        ZBX_METADATA: "linux role=web seg=srv"
+
+    db01:                                  # 10.10.10.12
+      image: zabbix/zabbix-agent2:@ZBX_TAG@
+      env:
+        ZBX_HOSTNAME: db01
+        ZBX_SERVER_HOST: 10.10.10.2
+        ZBX_METADATA: "linux role=db seg=srv"
+
+    srv-bare01:                            # 10.10.10.21, SANS agent : discovery SSH -> install -> autoreg
+      image: lscr.io/linuxserver/openssh-server:latest
+      env: &bareenv
+        PASSWORD_ACCESS: "true"
+        USER_NAME: zbx
+        USER_PASSWORD: zbx
+        SUDO_ACCESS: "true"                # sshd écoute sur 2222 (image linuxserver, non-root)
+
+    # ---------- Segment NET 10.10.20.0/24 (SNMP simulé) ----------
+    proxy-net:                             # 10.10.20.2
+      image: zabbix/zabbix-proxy-sqlite3:@ZBX_TAG@
+      env:
+        <<: *proxyenv
+        ZBX_HOSTNAME: proxy-net
+
+    sw-core01:                             # 10.10.20.11  Cisco Catalyst simulé
+      image: snmpsim-lab:latest
+      binds: [snmpsim/data/sw-core01.snmprec:/data/public.snmprec:ro]
+    sw-acc01:                              # 10.10.20.12  Juniper EX simulé
+      image: snmpsim-lab:latest
+      binds: [snmpsim/data/sw-acc01.snmprec:/data/public.snmprec:ro]
+    prn01:                                 # 10.10.20.21  imprimante HP simulée
+      image: snmpsim-lab:latest
+      binds: [snmpsim/data/prn01.snmprec:/data/public.snmprec:ro]
+
+    # ---------- Segment DMZ 10.10.30.0/24 ----------
+    proxy-dmz:                             # 10.10.30.2
+      image: zabbix/zabbix-proxy-sqlite3:@ZBX_TAG@
+      env:
+        <<: *proxyenv
+        ZBX_HOSTNAME: proxy-dmz
+
+    dmz-web01:                             # 10.10.30.11
+      image: zabbix/zabbix-agent2:@ZBX_TAG@
+      env:
+        ZBX_HOSTNAME: dmz-web01
+        ZBX_SERVER_HOST: 10.10.30.2
+        ZBX_METADATA: "linux role=web seg=dmz"
+
+    dmz-bare01:                            # 10.10.30.21
+      image: lscr.io/linuxserver/openssh-server:latest
+      env: *bareenv
+
+  links:
+    # mgmt
+    - endpoints: ["r1:eth1",         "br-mgmt:mg-r1"]
+    # srv
+    - endpoints: ["r1:eth2",         "br-srv:sv-r1"]
+    - endpoints: ["proxy-srv:eth1",  "br-srv:sv-prx"]
+    - endpoints: ["web01:eth1",      "br-srv:sv-web01"]
+    - endpoints: ["db01:eth1",       "br-srv:sv-db01"]
+    - endpoints: ["srv-bare01:eth1", "br-srv:sv-bare01"]
+    # net
+    - endpoints: ["r1:eth3",         "br-net:nt-r1"]
+    - endpoints: ["proxy-net:eth1",  "br-net:nt-prx"]
+    - endpoints: ["sw-core01:eth1",  "br-net:nt-swc"]
+    - endpoints: ["sw-acc01:eth1",   "br-net:nt-swa"]
+    - endpoints: ["prn01:eth1",      "br-net:nt-prn"]
+    # dmz
+    - endpoints: ["r1:eth4",         "br-dmz:dz-r1"]
+    - endpoints: ["proxy-dmz:eth1",  "br-dmz:dz-prx"]
+    - endpoints: ["dmz-web01:eth1",  "br-dmz:dz-web"]
+    - endpoints: ["dmz-bare01:eth1", "br-dmz:dz-bare"]
